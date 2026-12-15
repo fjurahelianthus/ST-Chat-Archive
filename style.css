@@ -1,0 +1,18 @@
+.chat_archive_popup { text-align: start; }
+.chat_archive_popup h3 { margin-top: 0; overflow-wrap: anywhere; }
+.chat_archive_names { max-height: 45vh; overflow-y: auto; overflow-wrap: anywhere; }
+.chat_archive_bar, .chat_archive_actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.chat_archive_bar input { flex: 1 1 12em; }
+.chat_archive_popup .menu_button, .chat_archive_settings .menu_button { width: auto; margin: 0; white-space: nowrap; }
+.chat_archive_settings .chat_archive_actions { margin: 8px 0; }
+.chat_archive_entry {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--SmartThemeBorderColor);
+}
+.chat_archive_info { flex: 1 1 14em; min-width: 0; overflow-wrap: anywhere; }
+.chat_archive_message { padding: 8px 0; border-bottom: 1px solid var(--SmartThemeBorderColor); }
+.chat_archive_message div { white-space: pre-wrap; overflow-wrap: anywhere; }

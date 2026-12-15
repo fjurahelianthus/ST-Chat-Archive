@@ -29,10 +29,14 @@ Install from the extension manager with this repository's URL. The panel is unde
 
 ## Storage / 存放位置
 
+One folder per character, next to the original, with file names unchanged. They are ordinary SillyTavern JSONL files and can be moved back by hand.
+
+每个角色一个文件夹，就在原来的旁边，文件名不变。都是普通的 SillyTavern JSONL，也可以自己手动搬回去。
+
 ```
-data/_tauritavern/extension-store/st-chat-archive/
-  blobs/<YYYY-MM>/<key>.jsonl    chats, ordinary SillyTavern JSONL / 聊天本体
-  kv/index/<key>.json            character and original name / 角色与原名
+data/default-user/chats/
+  Alice/           chats in use / 正在用的
+  Alice_archive/   archived / 归档的
 ```
 
 A chat is copied, read back and compared before the original is deleted.
@@ -41,7 +45,7 @@ A chat is copied, read back and compared before the original is deleted.
 
 ## Notes / 注意
 
-- Plain SillyTavern is not supported: it has no extension storage. / 原版 SillyTavern 没有扩展存储，不能用。
+- Written for TauriTavern. Not tested on plain SillyTavern. / 为 TauriTavern 编写，没有在原版 SillyTavern 上测试过。
 - TauriTavern removes a chat's Agent workspace (run history) when its file is deleted, and archiving does the same. The messages are kept in full. / TauriTavern 删除聊天文件时会连带清掉它的 Agent 工作区（运行记录），归档也一样。消息本身完整保留。
 
 ## Development / 开发

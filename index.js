@@ -1,9 +1,10 @@
 // Chat Archive: once a month, moves chats idle since before last month into an archive.
 
-import { chatId, createArchive, isProtected, monthKey, selectChats, stem } from './core.js';
+import { archiveAvatar, chatId, createArchive, isProtected, monthKey, selectChats, stem, toJsonl } from './core.js';
 
 const LOG = '[chat-archive]';
 const LOCAL_KEY = 'st_chat_archive';
+const SHARED_KEY = 'chat_archive';
 const PAGE = 100;
 
 const ZH = {
@@ -14,7 +15,6 @@ const ZH = {
     'Archive now': '立即归档',
     'Open archive': '打开归档',
     'Delete empty chats': '清理空聊天',
-    'This extension needs TauriTavern.': '这个扩展只能在 TauriTavern 里用。',
     'Nothing to archive.': '没有需要归档的聊天。',
     'No empty chats.': '没有空聊天。',
     'These ${0} chats will be archived:': '这 ${0} 个聊天会被归档：',
@@ -73,6 +73,23 @@ function saveLocal() {
     }
 }
 
+// ---------- state saved with the host's settings ----------
+
+// restored: when chats were put back, so they are not archived again at once
+// avatars:  characters that have an archive, so it can still be opened after the card is deleted
+function getShared() {
+    const all = ctx().extensionSettings;
+    all[SHARED_KEY] = { restored: {}, avatars: [], ...all[SHARED_KEY] };
+    return all[SHARED_KEY];
+}
+
+function rememberAvatar(avatar) {
+    const { avatars } = getShared();
+    if (avatars.includes(avatar)) return;
+    avatars.push(avatar);
+    ctx().saveSettingsDebounced();
+}
+
 // ---------- chat files ----------
 
 async function post(url, body) {
@@ -94,7 +111,10 @@ const chatFiles = {
     write: (avatar, file, chat) => post('/api/chats/save', { avatar_url: avatar, file_name: file, chat, force: true }),
     // Posted directly, without the CHAT_DELETED event: vector indexes and the like stay valid for a restore.
     remove: (avatar, file) => post('/api/chats/delete', { avatar_url: avatar, chatfile: `${file}.jsonl` }),
+    list: avatar => post('/api/chats/search', { avatar_url: avatar, query: '' }),
 };
+
+const archive = createArchive(chatFiles);
 
 function getGuard() {
     const { characters, characterId, groupId, accountStorage, getCurrentChatId } = ctx();
@@ -114,15 +134,14 @@ function getGuard() {
 
 async function scan() {
     const rows = await post('/api/chats/recent', {});
-    return selectChats(rows, getGuard(), { restored: await archive.getRestored() });
+    return selectChats(rows, getGuard(), { restored: getShared().restored });
 }
 
 const characterOf = avatar => ctx().characters.find(character => character.avatar === avatar);
-const nameOf = avatar => characterOf(avatar)?.name ?? avatar;
+const nameOf = avatar => characterOf(avatar)?.name ?? avatar.replace(/\.png$/i, '');
 
 // ---------- actions ----------
 
-let archive = null;
 let busy = false;
 
 async function exclusive(action) {
@@ -160,7 +179,7 @@ async function processRows(rows, work, doneText) {
         const locked = () => isProtected(row, getGuard());
         if (locked()) continue;
         try {
-            if (await work(row, locked) !== null) done++;
+            if (await work(row, locked) !== false) done++;
         } catch (error) {
             failed++;
             console.error(LOG, chatId(row.avatar, row.file_name), error);
@@ -171,9 +190,13 @@ async function processRows(rows, work, doneText) {
     return failed;
 }
 
-const archiveRows = rows => processRows(
-    rows, (row, locked) => archive.add(row, nameOf(row.avatar), locked), 'Archived ${0} chats.',
-);
+const archiveRows = rows => processRows(rows, async (row, locked) => {
+    if (characterOf(archiveAvatar(row.avatar))) {
+        throw new Error(`A character already uses the folder ${archiveAvatar(row.avatar)}`);
+    }
+    rememberAvatar(row.avatar);
+    return archive.add(row, locked);
+}, 'Archived ${0} chats.');
 
 async function runMonthly() {
     const month = monthKey(new Date());
@@ -207,7 +230,7 @@ const cleanEmpty = () => exclusive(async () => {
     await processRows(empty, async row => {
         const file = stem(row.file_name);
         const records = await chatFiles.read(row.avatar, file);
-        if (records?.length > 1) return null; // gained messages since the scan
+        if (records?.length > 1) return false; // gained messages since the scan
         await chatFiles.remove(row.avatar, file);
     }, 'Deleted ${0} empty chats.');
 });
@@ -228,13 +251,10 @@ function button(text, onClick) {
     return node;
 }
 
-const formatSize = bytes => bytes < 1048576 ? `${Math.ceil(bytes / 1024)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
-const parse = text => text.split('\n').slice(1).map(line => JSON.parse(line));
-
 async function viewEntry(entry) {
-    const messages = parse(await archive.readText(entry));
+    const messages = (await archive.read(entry)).slice(1);
     const box = el('div', 'chat_archive_popup');
-    box.append(el('h3', '', `${entry.name} · ${entry.file}`));
+    box.append(el('h3', '', `${nameOf(entry.avatar)} · ${entry.file}`));
     const body = el('div', 'chat_archive_messages');
     let start = messages.length;
     const more = button('Show earlier messages', () => showMore());
@@ -256,8 +276,11 @@ async function viewEntry(entry) {
 }
 
 async function openArchive() {
-    let entries = await archive.list();
-    let hits = null; // keys matched by a full-text search
+    // A character whose own card uses an archive folder's name would show its live chats here.
+    const avatars = [...new Set([...ctx().characters.map(character => character.avatar), ...getShared().avatars])]
+        .filter(avatar => !characterOf(archiveAvatar(avatar)));
+    let entries = await archive.list(avatars);
+    let hits = null; // entries matched by a full-text search
     const box = el('div', 'chat_archive_popup');
     const bar = el('div', 'chat_archive_bar');
     const input = el('input', 'text_pole');
@@ -275,19 +298,21 @@ async function openArchive() {
             return void toastr.warning(tr('This character no longer exists. Export the chat instead.'), tr('Chat Archive'));
         }
         const file = await archive.restore(entry);
+        getShared().restored[chatId(entry.avatar, file)] = Date.now();
+        ctx().saveSettingsDebounced();
         drop(entry);
         toastr.success(tr('Restored as "${0}".', file), tr('Chat Archive'));
     });
 
     const exportEntry = entry => exclusive(async () => {
         const { download } = await import('/scripts/utils.js');
-        await download(await archive.readText(entry), `${entry.file}.jsonl`, 'application/jsonl');
+        await download(toJsonl(await archive.read(entry)), `${entry.file}.jsonl`, 'application/jsonl');
     });
 
     const deleteEntry = entry => exclusive(async () => {
         const { callGenericPopup, POPUP_TYPE, POPUP_RESULT } = ctx();
         const question = el('div');
-        question.append(el('h3', '', tr('Permanently delete this archived chat?')), el('p', '', `${entry.name} · ${entry.file}`));
+        question.append(el('h3', '', tr('Permanently delete this archived chat?')), el('p', '', `${nameOf(entry.avatar)} · ${entry.file}`));
         const result = await callGenericPopup(question, POPUP_TYPE.CONFIRM, '', { okButton: tr('Delete'), cancelButton: tr('Cancel') });
         if (result !== POPUP_RESULT.AFFIRMATIVE) return;
         await archive.remove(entry);
@@ -297,8 +322,8 @@ async function openArchive() {
     function render() {
         const query = input.value.trim().toLowerCase();
         const shown = entries.filter(entry => hits
-            ? hits.has(entry.key)
-            : `${entry.name} ${entry.file}`.toLowerCase().includes(query));
+            ? hits.has(entry)
+            : `${nameOf(entry.avatar)} ${entry.file}`.toLowerCase().includes(query));
         listBox.replaceChildren();
         if (!shown.length) {
             listBox.append(el('p', '', tr(entries.length ? 'No matches.' : 'The archive is empty.')));
@@ -309,9 +334,9 @@ async function openArchive() {
             const item = el('div', 'chat_archive_entry');
             const info = el('div', 'chat_archive_info');
             info.append(
-                el('b', '', entry.name),
+                el('b', '', nameOf(entry.avatar)),
                 el('div', '', entry.file),
-                el('small', '', `${new Date(entry.lastMessageAt).toLocaleDateString()} · ${tr('${0} messages', entry.count)} · ${formatSize(entry.size)}`),
+                el('small', '', `${new Date(entry.lastMessageAt).toLocaleDateString()} · ${tr('${0} messages', entry.count)} · ${entry.size}`),
             );
             const actions = el('div', 'chat_archive_actions');
             actions.append(
@@ -330,8 +355,8 @@ async function openArchive() {
         if (!query) return;
         const found = new Set();
         for (const entry of entries) {
-            const messages = parse(await archive.readText(entry));
-            if (messages.some(message => String(message.mes ?? '').toLowerCase().includes(query))) found.add(entry.key);
+            const messages = (await archive.read(entry)).slice(1);
+            if (messages.some(message => String(message.mes ?? '').toLowerCase().includes(query))) found.add(entry);
         }
         hits = found;
         render();
@@ -361,46 +386,59 @@ function addPanel() {
     const header = el('div', 'inline-drawer-toggle inline-drawer-header');
     header.append(el('b', '', tr('Chat Archive')), el('div', 'inline-drawer-icon fa-solid fa-circle-chevron-down down'));
     const content = el('div', 'inline-drawer-content');
-    if (archive) {
-        const label = el('label', 'checkbox_label');
-        toggle = el('input');
-        toggle.type = 'checkbox';
-        toggle.addEventListener('change', () => {
-            // Turning it on goes back to asking, so nothing moves without one confirmation.
-            local.auto = toggle.checked ? null : false;
-            saveLocal();
-            void runMonthly();
-        });
-        syncToggle();
-        label.append(toggle, el('span', '', tr('Archive automatically once a month')));
-        const actions = el('div', 'chat_archive_actions');
-        actions.append(
-            button('Archive now', runNow),
-            button('Open archive', () => openArchive().catch(error => {
-                console.error(LOG, error);
-                toastr.error(tr('Something went wrong: ${0}', error.message), tr('Chat Archive'));
-            })),
-            button('Delete empty chats', cleanEmpty),
-        );
-        content.append(label, el('small', '', tr('Chats whose last message is older than the start of last month are moved to the archive. Each character\'s current chat, pinned chats and group chats stay where they are.')), actions);
-    } else {
-        content.append(el('p', '', tr('This extension needs TauriTavern.')));
-    }
+    const label = el('label', 'checkbox_label');
+    toggle = el('input');
+    toggle.type = 'checkbox';
+    toggle.addEventListener('change', () => {
+        // Turning it on goes back to asking, so nothing moves without one confirmation.
+        local.auto = toggle.checked ? null : false;
+        saveLocal();
+        void runMonthly();
+    });
+    syncToggle();
+    label.append(toggle, el('span', '', tr('Archive automatically once a month')));
+    const actions = el('div', 'chat_archive_actions');
+    actions.append(
+        button('Archive now', runNow),
+        button('Open archive', () => openArchive().catch(error => {
+            console.error(LOG, error);
+            toastr.error(tr('Something went wrong: ${0}', error.message), tr('Chat Archive'));
+        })),
+        button('Delete empty chats', cleanEmpty),
+    );
+    content.append(label, el('small', '', tr('Chats whose last message is older than the start of last month are moved to the archive. Each character\'s current chat, pinned chats and group chats stay where they are.')), actions);
     drawer.append(header, content);
     document.getElementById('extensions_settings2')?.append(drawer);
 }
 
+// 0.1.0 kept archives in TauriTavern's extension store. Bring them over.
+async function moveOldArchive() {
+    const store = window.__TAURITAVERN__?.api?.extension?.store;
+    if (!store) return;
+    const index = { namespace: 'st-chat-archive', table: 'index' };
+    for (const key of await store.listKeys(index)) {
+        const entry = await store.getJson({ ...index, key });
+        const blob = { namespace: index.namespace, table: entry.month, key: `${entry.key}.jsonl` };
+        const records = (await (await store.getBlob(blob)).text()).split('\n').map(line => JSON.parse(line));
+        rememberAvatar(entry.avatar);
+        await archive.adopt(entry.avatar, entry.file, records);
+        await store.deleteJson({ ...index, key });
+        await store.deleteBlob(blob);
+    }
+}
+
 async function start() {
     await (window.__TAURITAVERN__?.ready ?? window.__TAURITAVERN_MAIN_READY__);
-    const store = window.__TAURITAVERN__?.api?.extension?.store;
-    if (store?.tryGetJson && store.setBlob) archive = createArchive(store, chatFiles);
     addPanel();
-    if (!archive) return;
+    await exclusive(moveOldArchive);
 
     const { eventSource, eventTypes } = ctx();
-    eventSource.on(eventTypes.CHARACTER_RENAMED, (oldAvatar, newAvatar) =>
-        archive.renameCharacter(oldAvatar, newAvatar, characterOf(newAvatar)?.name)
-            .catch(error => console.error(LOG, 'could not follow the character rename', error)));
+    eventSource.on(eventTypes.CHARACTER_RENAMED, (oldAvatar, newAvatar) => {
+        if (!getShared().avatars.includes(oldAvatar)) return;
+        rememberAvatar(newAvatar);
+        archive.renameCharacter(oldAvatar, newAvatar)
+            .catch(error => console.error(LOG, 'could not follow the character rename', error));
+    });
     // The app can stay open across a month boundary, so also check when it comes back to the front.
     document.addEventListener('visibilitychange', () => {
         if (!document.hidden) void runMonthly();

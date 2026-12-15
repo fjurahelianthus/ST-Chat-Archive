@@ -1,31 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createArchive, cutoff, selectChats, toJsonl } from '../core.js';
+import { createArchive, cutoff, selectChats } from '../core.js';
 
 const at = (y, m, d, h = 12) => new Date(y, m - 1, d, h).getTime();
 const A = 'a.png';
 
+const AR = 'a_archive.png';
+
 function fixture() {
     const files = new Map();
-    const kv = new Map();
-    const blobs = new Map();
-    const id = o => `${o.table}/${o.key}`;
-    const store = {
-        setBlob: async o => void blobs.set(id(o), o.data),
-        getBlob: async o => blobs.get(id(o)),
-        deleteBlob: async o => void blobs.delete(id(o)),
-        setJson: async o => void kv.set(id(o), structuredClone(o.value)),
-        getJson: async o => kv.get(id(o)),
-        tryGetJson: async o => kv.has(id(o)) ? { found: true, value: kv.get(id(o)) } : { found: false },
-        deleteJson: async o => void kv.delete(id(o)),
-        listKeys: async o => [...kv.keys()].filter(k => k.startsWith(`${o.table}/`)).map(k => k.slice(o.table.length + 1)),
-    };
     const chats = {
         read: async (a, f) => structuredClone(files.get(`${a}/${f}`) ?? null),
         write: async (a, f, c) => void files.set(`${a}/${f}`, structuredClone(c)),
         remove: async (a, f) => void files.delete(`${a}/${f}`),
+        list: async a => [...files].filter(([k]) => k.startsWith(`${a}/`)).map(([k, c]) => ({
+            file_name: k.slice(a.length + 1), last_mes: at(2026, 10, 20), message_count: c.length - 1, file_size: '1 KB',
+        })),
     };
-    return { files, kv, blobs, store, chats, archive: createArchive(store, chats) };
+    return { files, chats, archive: createArchive(chats) };
 }
 const chat = text => [{ chat_metadata: { integrity: 'x' }, user_name: 'unused' }, { name: 'A', mes: text }];
 const row = { avatar: A, file_name: 'old.jsonl', last_mes: at(2026, 10, 20), chat_items: 1, mes: 'hi' };
@@ -53,57 +45,66 @@ test('selects only idle, unprotected character chats', () => {
     assert.deepEqual(result.empty.map(x => x.file_name), ['empty.jsonl']);
 });
 
-test('archive then restore returns identical contents', async () => {
-    const f = fixture();
-    const original = chat('第一行\n第二行   "x"');
-    f.files.set(`${A}/old`, original);
-    const entry = await f.archive.add(row, 'A', free);
+test('archive then restore keeps name and contents', async () => {
+    const { files, archive } = fixture();
+    const original = chat('第一行\n第二行 \u2028 "x"');
+    files.set(`${A}/小雪 - 舊聊天`, original);
+    assert.equal(await archive.add({ ...row, file_name: '小雪 - 舊聊天.jsonl' }, free), true);
+    assert.deepEqual([...files], [[`${AR}/小雪 - 舊聊天`, original]]);
+    const [entry] = await archive.list([A, 'other.png']);
+    assert.equal(entry.avatar, A);
     assert.equal(entry.month, '2026-10');
-    assert.equal(f.files.size, 0);
-    assert.equal((await f.archive.list()).length, 1);
-    assert.equal(await f.archive.restore(entry), 'old');
-    assert.deepEqual(f.files.get(`${A}/old`), original);
-    assert.equal((await f.archive.list()).length, 0);
-    assert.equal(f.blobs.size, 0);
-    assert.ok((await f.archive.getRestored())[`${A}/old`]);
+    assert.equal(await archive.restore(entry), '小雪 - 舊聊天');
+    assert.deepEqual([...files], [[`${A}/小雪 - 舊聊天`, original]]);
 });
 
-test('a corrupt copy leaves the original in place', async () => {
-    const f = fixture();
-    f.files.set(`${A}/old`, chat('x'));
-    f.store.getBlob = async () => new Blob(['broken']);
-    await assert.rejects(f.archive.add(row, 'A', free));
-    assert.equal(f.files.size, 1);
+test('a bad or failed copy leaves the original in place', async () => {
+    const { files, chats, archive } = fixture();
+    files.set(`${A}/old`, chat('x'));
+    chats.write = async (a, f) => void files.set(`${a}/${f}`, chat('broken'));
+    await assert.rejects(archive.add(row, free));
+    chats.write = async () => { throw new Error('disk full'); };
+    files.delete(`${AR}/old`);
+    await assert.rejects(archive.add(row, free));
+    assert.deepEqual(files.get(`${A}/old`), chat('x'));
 });
 
 test('a chat opened or changed during the copy is not deleted', async () => {
-    const f = fixture();
-    f.files.set(`${A}/old`, chat('x'));
-    assert.equal(await f.archive.add(row, 'A', () => true), null);
-    const set = f.store.setJson;
-    f.store.setJson = async o => { f.files.set(`${A}/old`, chat('changed')); return set(o); };
-    assert.equal(await f.archive.add(row, 'A', free), null);
-    assert.equal(f.files.size, 1);
-    assert.equal(f.blobs.size, 0);
+    const { files, chats, archive } = fixture();
+    files.set(`${A}/old`, chat('x'));
+    assert.equal(await archive.add(row, () => true), false);
+    const write = chats.write;
+    chats.write = async (...args) => { await write(...args); files.set(`${A}/old`, chat('changed')); };
+    assert.equal(await archive.add(row, free), false);
+    assert.deepEqual([...files], [[`${A}/old`, chat('changed')]]);
 });
 
 test('an interrupted run repeats without duplicates', async () => {
-    const f = fixture();
-    f.files.set(`${A}/old`, chat('x'));
-    const remove = f.chats.remove;
-    f.chats.remove = async () => { throw new Error('crash'); };
-    await assert.rejects(f.archive.add(row, 'A', free));
-    f.chats.remove = remove;
-    await f.archive.add(row, 'A', free);
-    assert.equal((await f.archive.list()).length, 1);
-    assert.equal(f.files.size, 0);
+    const { files, chats, archive } = fixture();
+    files.set(`${A}/old`, chat('x'));
+    const remove = chats.remove;
+    chats.remove = async () => { throw new Error('crash'); };
+    await assert.rejects(archive.add(row, free));
+    chats.remove = remove;
+    await archive.add(row, free);
+    assert.deepEqual([...files.keys()], [`${AR}/old`]);
 });
 
-test('restore never overwrites a different chat', async () => {
-    const f = fixture();
-    f.files.set(`${A}/old`, chat('x'));
-    const entry = await f.archive.add(row, 'A', free);
-    f.files.set(`${A}/old`, chat('new one'));
-    assert.equal(await f.archive.restore(entry), 'old (2)');
-    assert.equal(toJsonl(f.files.get(`${A}/old`)), toJsonl(chat('new one')));
+test('same names never overwrite each other, in either direction', async () => {
+    const { files, archive } = fixture();
+    files.set(`${AR}/old`, chat('first'));
+    files.set(`${A}/old`, chat('second'));
+    await archive.add(row, free);
+    assert.deepEqual(files.get(`${AR}/old`), chat('first'));
+    assert.deepEqual(files.get(`${AR}/old (2)`), chat('second'));
+    files.set(`${A}/old`, chat('third'));
+    assert.equal(await archive.restore({ avatar: A, file: 'old' }), 'old (2)');
+    assert.deepEqual(files.get(`${A}/old`), chat('third'));
+});
+
+test('the archive follows a character rename', async () => {
+    const { files, archive } = fixture();
+    files.set(`${AR}/old`, chat('x'));
+    await archive.renameCharacter(A, 'b.png');
+    assert.deepEqual([...files.keys()], ['b_archive.png/old']);
 });

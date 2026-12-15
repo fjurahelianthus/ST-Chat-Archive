@@ -1,12 +1,12 @@
-// Archive rules and storage, free of UI so they can be tested in Node.
+// Archive rules and file moves, free of UI so they can be tested in Node.
 //
-// Archived chats live in TauriTavern's extension store:
-//   blobs/<YYYY-MM>/<key>.jsonl   the chat, month = month of its last message
-//   kv/index/<key>.json           who it belongs to and what it was called
-//   kv/state/restored.json        when chats were put back, so they are not re-archived at once
+// Archived chats sit next to the originals, one folder per character, under their own names:
+//   chats/<character>/<chat>.jsonl  ->  chats/<character>_archive/<chat>.jsonl
+// No character card matches the archive folder, so the host never lists what is in it.
 
-export const NAMESPACE = 'st-chat-archive';
+const SUFFIX = '_archive';
 
+export const archiveAvatar = avatar => avatar.replace(/\.png$/i, `${SUFFIX}.png`);
 export const stem = name => String(name ?? '').replace(/\.jsonl$/i, '');
 export const chatId = (avatar, file) => `${avatar}/${stem(file)}`;
 
@@ -21,26 +21,6 @@ export function cutoff(now = new Date()) {
 }
 
 export const toJsonl = records => records.map(record => JSON.stringify(record)).join('\n');
-
-// cyrb53 (public domain). Only used for file names; contents are always compared in full.
-function hash(text, seed = 0) {
-    let a = 0xdeadbeef ^ seed;
-    let b = 0x41c6ce57 ^ seed;
-    for (let i = 0; i < text.length; i++) {
-        const c = text.charCodeAt(i);
-        a = Math.imul(a ^ c, 2654435761);
-        b = Math.imul(b ^ c, 1597334677);
-    }
-    a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
-    b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
-    return (4294967296 * (2097151 & b) + (a >>> 0)).toString(16).padStart(14, '0');
-}
-
-// Same chat with the same contents always maps to the same key, so an interrupted run can repeat.
-export function archiveKey(avatar, file, text) {
-    const source = `${chatId(avatar, file)}\n${text}`;
-    return hash(source) + hash(source, 1);
-}
 
 // The chat each character currently points at, plus the open one, must never be touched.
 export function isProtected(row, { characters, open, pinned }) {
@@ -64,97 +44,82 @@ export function selectChats(rows, guard, { now = new Date(), restored = {} } = {
     return { archive, empty };
 }
 
-/**
- * @param {object} store  TauriTavern's api.extension.store
- * @param {{ read: Function, write: Function, remove: Function }} chats  chat file access
- */
-export function createArchive(store, chats) {
-    const ns = { namespace: NAMESPACE };
-    const index = key => ({ ...ns, table: 'index', key });
-    const blob = entry => ({ ...ns, table: entry.month, key: `${entry.key}.jsonl` });
-    const RESTORED = { ...ns, table: 'state', key: 'restored' };
-
-    async function readText(entry) {
-        return (await store.getBlob(blob(entry))).text();
-    }
-
-    async function getRestored() {
-        const result = await store.tryGetJson(RESTORED);
-        return result.found ? result.value : {};
-    }
-
-    // Copy, read the copy back, and only then delete the original.
-    async function add(row, name, stillProtected) {
-        const file = stem(row.file_name);
-        const records = await chats.read(row.avatar, file);
-        if (!records?.length) throw new Error('Chat could not be read');
+/** @param {{ read: Function, write: Function, remove: Function, list: Function }} chats  chat file access */
+export function createArchive(chats) {
+    // Writes under the same name, or a numbered one when a different chat already has it.
+    // Returns only after the copy has been read back and matches.
+    async function put(avatar, name, records) {
         const text = toJsonl(records);
-        const entry = {
-            key: archiveKey(row.avatar, file, text),
-            month: monthKey(Number(row.last_mes)),
-            avatar: row.avatar,
-            name,
-            file,
-            lastMessageAt: Number(row.last_mes),
-            count: records.length - 1,
-            size: new Blob([text]).size,
-            preview: String(row.mes ?? '').slice(0, 200),
-            archivedAt: Date.now(),
-        };
-        await store.setBlob({ ...blob(entry), data: new Blob([text]) });
-        if (await readText(entry) !== text) throw new Error('The archived copy does not match the original');
-        await store.setJson({ ...index(entry.key), value: entry });
+        let file = name;
+        let existing = await chats.read(avatar, file);
+        for (let n = 2; existing && toJsonl(existing) !== text; n++) {
+            file = `${name} (${n})`;
+            existing = await chats.read(avatar, file);
+        }
+        const created = !existing;
+        if (created) {
+            await chats.write(avatar, file, records);
+            const written = await chats.read(avatar, file);
+            if (!written || toJsonl(written) !== text) throw new Error('The copy does not match the original');
+        }
+        return { file, created };
+    }
 
-        // The chat may have been opened or continued while it was being copied.
+    async function load(avatar, file) {
+        const records = await chats.read(avatar, file);
+        if (!records) throw new Error(`Chat could not be read: ${chatId(avatar, file)}`);
+        return records;
+    }
+
+    async function move(from, file, to) {
+        const target = await put(to, file, await load(from, file));
+        await chats.remove(from, file);
+        return target.file;
+    }
+
+    // Returns false when the chat was opened or continued while it was being copied.
+    async function add(row, stillProtected) {
+        const file = stem(row.file_name);
+        const target = archiveAvatar(row.avatar);
+        const records = await load(row.avatar, file);
+        const copy = await put(target, file, records);
         const current = await chats.read(row.avatar, file);
-        if (stillProtected() || !current || toJsonl(current) !== text) {
-            await remove(entry);
-            return null;
+        if (stillProtected() || !current || toJsonl(current) !== toJsonl(records)) {
+            if (copy.created) await chats.remove(target, copy.file);
+            return false;
         }
         await chats.remove(row.avatar, file);
-        return entry;
+        return true;
     }
 
-    async function list() {
-        const keys = await store.listKeys({ ...ns, table: 'index' });
+    async function list(avatars) {
         const entries = [];
-        for (let i = 0; i < keys.length; i += 20) {
-            entries.push(...await Promise.all(keys.slice(i, i + 20).map(key => store.getJson(index(key)))));
+        for (const avatar of avatars) {
+            for (const row of await chats.list(archiveAvatar(avatar))) {
+                entries.push({
+                    avatar,
+                    file: stem(row.file_name),
+                    lastMessageAt: Number(row.last_mes),
+                    month: monthKey(Number(row.last_mes)),
+                    count: Number(row.message_count),
+                    size: row.file_size,
+                });
+            }
         }
         return entries.sort((a, b) => b.lastMessageAt - a.lastMessageAt);
     }
 
-    async function remove(entry) {
-        await store.deleteJson(index(entry.key));
-        await store.deleteBlob(blob(entry));
-    }
-
-    // Puts the chat back under its old name, or a numbered one when that name is taken.
-    async function restore(entry) {
-        const text = await readText(entry);
-        const records = text.split('\n').map(line => JSON.parse(line));
-        let file = entry.file;
-        let existing = await chats.read(entry.avatar, file);
-        for (let n = 2; existing?.length && toJsonl(existing) !== text; n++) {
-            file = `${entry.file} (${n})`;
-            existing = await chats.read(entry.avatar, file);
-        }
-        if (!existing?.length) {
-            await chats.write(entry.avatar, file, records);
-            const written = await chats.read(entry.avatar, file);
-            if (!written || toJsonl(written) !== text) throw new Error('The restored chat does not match the archive');
-        }
-        await store.setJson({ ...RESTORED, value: { ...await getRestored(), [chatId(entry.avatar, file)]: Date.now() } });
-        await remove(entry);
-        return file;
-    }
-
-    async function renameCharacter(oldAvatar, newAvatar, newName) {
-        for (const entry of await list()) {
-            if (entry.avatar !== oldAvatar) continue;
-            await store.setJson({ ...index(entry.key), value: { ...entry, avatar: newAvatar, name: newName ?? entry.name } });
-        }
-    }
-
-    return { add, list, remove, restore, readText, getRestored, renameCharacter };
+    return {
+        add,
+        list,
+        adopt: (avatar, file, records) => put(archiveAvatar(avatar), file, records),
+        read: entry => load(archiveAvatar(entry.avatar), entry.file),
+        remove: entry => chats.remove(archiveAvatar(entry.avatar), entry.file),
+        restore: entry => move(archiveAvatar(entry.avatar), entry.file, entry.avatar),
+        async renameCharacter(oldAvatar, newAvatar) {
+            for (const entry of await list([oldAvatar])) {
+                await move(archiveAvatar(oldAvatar), entry.file, archiveAvatar(newAvatar));
+            }
+        },
+    };
 }

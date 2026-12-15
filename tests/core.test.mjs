@@ -108,3 +108,42 @@ test('the archive follows a character rename', async () => {
     await archive.renameCharacter(A, 'b.png');
     assert.deepEqual([...files.keys()], ['b_archive.png/old']);
 });
+
+test('revert snapshots the full chat, and undo swaps back without losing anything', async () => {
+    const { files, chats, archive } = fixture();
+    const say = (...texts) => [chat('')[0], ...texts.map(mes => ({ name: 'A', mes }))];
+    const texts = key => files.get(key).slice(1).map(m => m.mes);
+    const SNAP = `${AR}/old - revert`;
+    files.set(`${A}/old`, say('1', '2', '3', '4'));
+    const apply = async records => { await chats.write(A, 'old', records); return true; };
+    await archive.revert(A, 'old', 2, apply);
+    assert.deepEqual(texts(`${A}/old`), ['1', '2']);
+    assert.deepEqual(texts(SNAP), ['1', '2', '3', '4']);
+    assert.notEqual(files.get(SNAP)[0].chat_metadata.integrity, 'x');
+
+    files.get(`${A}/old`).push({ name: 'A', mes: 'new' });
+    await assert.rejects(archive.undoRevert(A, 'old', async () => { throw new Error('disk full'); }));
+    assert.deepEqual(texts(SNAP), ['1', '2', '3', '4']);
+    await archive.undoRevert(A, 'old', apply);
+    assert.deepEqual(texts(`${A}/old`), ['1', '2', '3', '4']);
+    assert.equal(files.get(`${A}/old`)[0].chat_metadata.integrity, 'x');
+    assert.deepEqual(texts(SNAP), ['1', '2', 'new']);
+
+    await archive.revert(A, 'old', 4, apply);
+    assert.equal(files.size, 2);
+
+    chats.write = async () => { throw new Error('disk full'); };
+    await assert.rejects(archive.revert(A, 'old', 1, apply));
+    assert.deepEqual(texts(`${A}/old`), ['1', '2', '3', '4']);
+});
+
+test('copies are never deleted under the id of the chat they came from', async () => {
+    const { files, chats, archive } = fixture();
+    files.set(`${A}/old`, chat('x'));
+    const ids = [];
+    const remove = chats.remove;
+    chats.remove = async (a, f) => { ids.push(files.get(`${a}/${f}`)[0].chat_metadata.integrity); return remove(a, f); };
+    await archive.add(row, () => true);
+    assert.equal(ids.length, 1);
+    assert.notEqual(ids[0], 'x');
+});

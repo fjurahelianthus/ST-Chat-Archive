@@ -21,6 +21,12 @@ The first run on a device lists the chats and asks before moving anything.
 
 每台设备第一次运行时会先列出清单，确认后才开始。
 
+## Revert / 回退
+
+The ↺ button next to **Create branch** keeps that message, removes everything after it, and stays in the same chat. Click the notification to undo. The state before the latest revert is kept in the archive as `<chat> - revert`, one per chat. Only messages go back; chat variables do not. Single-character chats only.
+
+“创建分支”旁边的 ↺ 会保留这条消息、去掉后面的全部，并且还在同一个聊天里。点提示可以撤销。最近一次回退前的完整聊天会存进归档，名字是“聊天名 - revert”，每个聊天只留一份。只回退消息，聊天变量不会跟着变。仅支持单人聊天。
+
 ## Install / 安装
 
 Install from the extension manager with this repository's URL. The panel is under Extensions → Chat Archive.

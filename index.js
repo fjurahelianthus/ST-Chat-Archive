@@ -1,4 +1,5 @@
 // Chat Archive: once a month, moves chats idle since before last month into an archive.
+// Also adds a revert button to messages, with the previous state kept in the archive.
 
 import { archiveAvatar, chatId, createArchive, isProtected, monthKey, selectChats, stem, toJsonl } from './core.js';
 
@@ -38,6 +39,12 @@ const ZH = {
     'Restored as "${0}".': '已还原为“${0}”。',
     'This character no longer exists. Export the chat instead.': '这个角色已经不在了，可以改用导出。',
     'Permanently delete this archived chat?': '永久删除这个归档的聊天？',
+    'Revert to here': '回到这里',
+    'Reverted, ${0} messages removed. Click here to undo.': '已回到这里，去掉了 ${0} 条消息。点这里撤销。',
+    'Swapped with the previous state. Click here to swap back.': '已换回前一个状态。点这里再换回来。',
+    'Wait for the reply to finish first.': '先等回复生成完。',
+    'Chats are being archived. Try again when that is done.': '正在归档，等结束了再试。',
+    'Revert only works in single-character chats.': '只能在单人聊天里回退。',
     'Show earlier messages': '显示更早的消息',
     'Something went wrong: ${0}': '出错了：${0}',
 };
@@ -114,7 +121,7 @@ const chatFiles = {
     list: avatar => post('/api/chats/search', { avatar_url: avatar, query: '' }),
 };
 
-const archive = createArchive(chatFiles);
+const archive = createArchive(chatFiles, () => ctx().uuidv4());
 
 function getGuard() {
     const { characters, characterId, groupId, accountStorage, getCurrentChatId } = ctx();
@@ -234,6 +241,80 @@ const cleanEmpty = () => exclusive(async () => {
         await chatFiles.remove(row.avatar, file);
     }, 'Deleted ${0} empty chats.');
 });
+
+// ---------- revert ----------
+
+const openChat = () => {
+    const { characters, characterId, groupId, getCurrentChatId } = ctx();
+    const avatar = characters[characterId]?.avatar;
+    const file = getCurrentChatId();
+    return !groupId && avatar && file ? { avatar, file: stem(file) } : null;
+};
+
+// change(apply) works from the saved chat and passes apply() what it should become.
+async function replaceOpenChat(target, change) {
+    const same = () => {
+        const now = openChat();
+        return now && chatId(now.avatar, now.file) === chatId(target.avatar, target.file);
+    };
+    if (!same()) return false;
+    await ctx().saveChat();
+    rememberAvatar(target.avatar);
+    return change(async records => {
+        if (!same() || document.body.dataset.generating) return false;
+        await chatFiles.write(target.avatar, target.file, records);
+        if (same()) await ctx().reloadCurrentChat();
+        return true;
+    });
+}
+
+function canRevert() {
+    const title = tr('Chat Archive');
+    if (busy) toastr.info(tr('Chats are being archived. Try again when that is done.'), title);
+    else if (document.body.dataset.generating) toastr.info(tr('Wait for the reply to finish first.'), title);
+    else return true;
+    return false;
+}
+
+const undoToast = (text, target) => toastr.success(text, tr('Chat Archive'), {
+    timeOut: 15000,
+    extendedTimeOut: 5000,
+    onclick: () => canRevert() && exclusive(async () => {
+        if (await replaceOpenChat(target, apply => archive.undoRevert(target.avatar, target.file, apply))) {
+            undoToast(tr('Swapped with the previous state. Click here to swap back.'), target);
+        }
+    }),
+});
+
+function revertTo(messageId) {
+    const target = openChat();
+    if (!target) return void toastr.info(tr('Revert only works in single-character chats.'), tr('Chat Archive'));
+    if (!canRevert()) return;
+    const removed = ctx().chat.length - messageId - 1;
+    if (!(removed > 0)) return;
+    return exclusive(async () => {
+        if (!await replaceOpenChat(target, apply => archive.revert(target.avatar, target.file, messageId + 1, apply))) return;
+        undoToast(tr('Reverted, ${0} messages removed. Click here to undo.', removed), target);
+        const { eventSource, eventTypes, chat } = ctx();
+        await eventSource.emit(eventTypes.MESSAGE_DELETED, chat.length);
+    });
+}
+
+function addRevertButton() {
+    const create = () => {
+        const node = el('div', 'mes_button chat_archive_revert fa-solid fa-rotate-left');
+        node.title = tr('Revert to here');
+        return node;
+    };
+    // The template covers messages rendered from now on; the rest are already on the page.
+    for (const branch of document.querySelectorAll('#message_template .mes_create_branch, #chat .mes_create_branch')) {
+        branch.after(create());
+    }
+    document.addEventListener('click', event => {
+        const node = event.target instanceof Element && event.target.closest('.chat_archive_revert');
+        if (node) void revertTo(Number(node.closest('.mes')?.getAttribute('mesid')));
+    });
+}
 
 // ---------- archive browser ----------
 
@@ -430,6 +511,7 @@ async function moveOldArchive() {
 async function start() {
     await (window.__TAURITAVERN__?.ready ?? window.__TAURITAVERN_MAIN_READY__);
     addPanel();
+    addRevertButton();
     await exclusive(moveOldArchive);
 
     const { eventSource, eventTypes } = ctx();

@@ -44,8 +44,30 @@ export function selectChats(rows, guard, { now = new Date(), restored = {} } = {
     return { archive, empty };
 }
 
-/** @param {{ read: Function, write: Function, remove: Function, list: Function }} chats  chat file access */
-export function createArchive(chats) {
+const withIntegrity = ([header, ...messages], integrity) =>
+    [{ ...header, chat_metadata: { ...header.chat_metadata, integrity } }, ...messages];
+
+// The one snapshot kept per chat, taken before a revert (or before undoing one).
+const revertName = file => `${stem(file)} - revert`;
+
+/**
+ * @param {{ read: Function, write: Function, remove: Function, list: Function }} chats  chat file access
+ * @param {() => string} newId
+ */
+export function createArchive(chats, newId = () => crypto.randomUUID()) {
+    async function write(avatar, file, records) {
+        await chats.write(avatar, file, records);
+        const written = await chats.read(avatar, file);
+        if (!written || toJsonl(written) !== toJsonl(records)) throw new Error('The copy does not match the original');
+    }
+
+    // Deleting a chat also deletes the host data stored under its integrity id. A copy shares that id
+    // with the chat it came from, so give it another one first.
+    async function discard(avatar, file) {
+        await chats.write(avatar, file, withIntegrity(await load(avatar, file), newId()));
+        await chats.remove(avatar, file);
+    }
+
     // Writes under the same name, or a numbered one when a different chat already has it.
     // Returns only after the copy has been read back and matches.
     async function put(avatar, name, records) {
@@ -57,11 +79,7 @@ export function createArchive(chats) {
             existing = await chats.read(avatar, file);
         }
         const created = !existing;
-        if (created) {
-            await chats.write(avatar, file, records);
-            const written = await chats.read(avatar, file);
-            if (!written || toJsonl(written) !== text) throw new Error('The copy does not match the original');
-        }
+        if (created) await write(avatar, file, records);
         return { file, created };
     }
 
@@ -73,7 +91,7 @@ export function createArchive(chats) {
 
     async function move(from, file, to) {
         const target = await put(to, file, await load(from, file));
-        await chats.remove(from, file);
+        await discard(from, file);
         return target.file;
     }
 
@@ -85,7 +103,7 @@ export function createArchive(chats) {
         const copy = await put(target, file, records);
         const current = await chats.read(row.avatar, file);
         if (stillProtected() || !current || toJsonl(current) !== toJsonl(records)) {
-            if (copy.created) await chats.remove(target, copy.file);
+            if (copy.created) await discard(target, copy.file);
             return false;
         }
         await chats.remove(row.avatar, file);
@@ -109,12 +127,34 @@ export function createArchive(chats) {
         return entries.sort((a, b) => b.lastMessageAt - a.lastMessageAt);
     }
 
+    const snapshot = (avatar, file, records) =>
+        write(archiveAvatar(avatar), revertName(file), withIntegrity(records, newId()));
+
+    // Both hand `apply` the records the chat should now have. It returns false if it did not use them.
+    async function revert(avatar, file, keep, apply) {
+        const records = await load(avatar, file);
+        await snapshot(avatar, file, records);
+        return apply(records.slice(0, keep + 1)); // + header
+    }
+
+    // Swaps with the snapshot, so whatever was written since the revert is not lost either.
+    async function undoRevert(avatar, file, apply) {
+        const current = await load(avatar, file);
+        const before = await load(archiveAvatar(avatar), revertName(file));
+        // The snapshot is the only copy of `before` until the chat itself has been written.
+        if (!await apply(withIntegrity(before, current[0].chat_metadata?.integrity ?? newId()))) return false;
+        await snapshot(avatar, file, current);
+        return true;
+    }
+
     return {
         add,
+        revert,
+        undoRevert,
         list,
         adopt: (avatar, file, records) => put(archiveAvatar(avatar), file, records),
         read: entry => load(archiveAvatar(entry.avatar), entry.file),
-        remove: entry => chats.remove(archiveAvatar(entry.avatar), entry.file),
+        remove: entry => discard(archiveAvatar(entry.avatar), entry.file),
         restore: entry => move(archiveAvatar(entry.avatar), entry.file, entry.avatar),
         async renameCharacter(oldAvatar, newAvatar) {
             for (const entry of await list([oldAvatar])) {
